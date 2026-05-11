@@ -31,6 +31,10 @@ def build_customer_features(raw_data_dir: str, handle_missing='forward_fill') ->
     df_app = pd.read_csv(os.path.join(raw_data_dir, 'FACT_APP_USAGE_v3.csv'))
     df_snap = pd.read_csv(os.path.join(raw_data_dir, 'FACT_CUSTOMER_SNAPSHOT.csv'))
 
+    # Import các hàm đặc trưng nâng cao
+    from src.benford_utils import benford_deviation
+    from src.temporal_utils import compute_night_tx_count, compute_avg_time_between_tx, compute_personal_zscore
+
     print(">>> Đang làm sạch dữ liệu tiền tệ...")
     for col in ['amount', 'balance_after']:
         if col in df_trans.columns:
@@ -60,6 +64,22 @@ def build_customer_features(raw_data_dir: str, handle_missing='forward_fill') ->
     trans_features['p75_tx_amount'] = df_trans.groupby('customer_id')['amount'].apply(
         lambda x: x.quantile(0.75)
     ).reset_index(drop=True)
+
+    # Đặc trưng Benford: Độ lệch chuẩn phân phối chữ số đầu tiên
+    benford_dev = df_trans.groupby('customer_id')['amount'].apply(benford_deviation)
+    trans_features = trans_features.merge(benford_dev.rename('benford_deviation'), left_on='customer_id', right_index=True, how='left')
+
+    # Đặc trưng vận tốc: Số giao dịch ban đêm và thời gian giữa 2 giao dịch
+    night_tx_count = compute_night_tx_count(df_trans)
+    trans_features = trans_features.merge(night_tx_count.rename('night_tx_count'), left_on='customer_id', right_index=True, how='left')
+
+    avg_time_between_tx = compute_avg_time_between_tx(df_trans)
+    trans_features = trans_features.merge(avg_time_between_tx.rename('avg_time_between_tx'), left_on='customer_id', right_index=True, how='left')
+
+    # Đặc trưng Z-score cá nhân: Trung bình Z-score 90 ngày gần nhất
+    zscore_df = compute_personal_zscore(df_trans, window_days=90)
+    mean_zscore = zscore_df.groupby('customer_id')['zscore_amount'].mean()
+    trans_features = trans_features.merge(mean_zscore.rename('mean_zscore_90d'), left_on='customer_id', right_index=True, how='left')
 
     # 2. App usage - Thêm stats
     app_features = df_app.groupby('customer_id').agg(

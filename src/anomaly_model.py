@@ -3,7 +3,7 @@ import os
 import pandas as pd
 import numpy as np
 from sklearn.ensemble import IsolationForest
-from sklearn.covariance import EllipticEnvelope
+from sklearn.svm import OneClassSVM
 from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import StandardScaler, RobustScaler
 from sklearn.metrics import precision_score, recall_score, f1_score, roc_auc_score, confusion_matrix
@@ -11,16 +11,41 @@ import warnings
 warnings.filterwarnings('ignore')
 
 class AnomalyDetector:
-    """
-    Bộ phát hiện bất thường sử dụng Ensemble của nhiều mô hình.
+        def pseudo_label_and_rule_mining(self, df, score_col='anomaly_score', top_pct=0.01):
+                """
+                Gán nhãn pseudo-label cho top anomaly và huấn luyện LightGBM để tìm rules.
+                """
+                from src.pseudo_label_utils import pseudo_label_top_anomalies, train_rule_mining_tree
+                labels = pseudo_label_top_anomalies(df, score_col=score_col, top_pct=top_pct)
+                feature_cols = [c for c in df.columns if c not in ['customer_id', score_col]]
+                model = train_rule_mining_tree(df.assign(label=labels), label_col='label', feature_cols=feature_cols)
+                return model, labels
+        def compute_silhouette_score(self, df):
+            """
+            Tính Silhouette Score giữa anomaly và inlier trên tập features đã scale.
+            """
+            from src.metrics_xai_utils import compute_silhouette
+            X_scaled, _ = self._preprocess_features(df, fit=False)
+            labels = df['is_anomaly'] if 'is_anomaly' in df.columns else None
+            if labels is None:
+                raise ValueError('Thiếu nhãn is_anomaly để tính Silhouette Score')
+            return compute_silhouette(X_scaled, labels.values)
+
+        def explain_with_shap(self, df, model='iforest', nsamples=100):
+            """
+            Giải thích anomaly score bằng SHAP cho model đã huấn luyện.
+            model: 'iforest', 'lof', 'ocsvm'
+            """
+            from src.metrics_xai_utils import explain_shap
+            X_scaled, _ = self._preprocess_features(df, fit=False)
+            if model == 'iforest':
+                return explain_shap(self.iforest, X_scaled, nsamples=nsamples)
+            elif model == 'ocsvm':
+                return explain_shap(self.ocsvm, X_scaled, nsamples=nsamples)
+            else:
+                raise NotImplementedError('SHAP chỉ hỗ trợ Isolation Forest và OneClassSVM')
     
-    Mô hình được hỗ trợ:
-    - Isolation Forest: Tốt cho high-dimensional data
-    - Local Outlier Factor: Tốt cho local density anomalies
-    - Elliptic Envelope: Tốt cho Gaussian distribution
-    """
-    
-    def __init__(self, contamination=0.05, random_state=42, ensemble=True):
+def __init__(self, contamination=0.05, random_state=42, ensemble=True):
         """
         Parameters:
         -----------
@@ -60,15 +85,12 @@ class AnomalyDetector:
             n_jobs=-1
         )
         
-        self.elliptic = EllipticEnvelope(
-            contamination=contamination,
-            random_state=random_state
-        )
+        self.ocsvm = OneClassSVM(kernel='rbf', gamma='scale', nu=contamination)
         
         self.scaler = RobustScaler()  # Tốt hơn StandardScaler với outliers
         self.fitted = False
         
-    def _preprocess_features(self, df: pd.DataFrame, fit=True):
+def _preprocess_features(self, df: pd.DataFrame, fit=True):
         """Chuẩn hóa dữ liệu"""
         X = df[self.feature_cols].copy()
         
@@ -88,7 +110,7 @@ class AnomalyDetector:
         
         return X_scaled, available_cols
 
-    def train_and_evaluate(self, df: pd.DataFrame, model_dir: str) -> pd.DataFrame:
+def train_and_evaluate(self, df: pd.DataFrame, model_dir: str) -> pd.DataFrame:
         """
         Huấn luyện mô hình anomaly detection
         
@@ -117,36 +139,32 @@ class AnomalyDetector:
         lof_scores = self.lof.negative_outlier_factor_
         lof_preds = self.lof.predict(X_scaled)
 
-        print(">>> Huấn luyện Elliptic Envelope...")
-        self.elliptic.fit(X_scaled)
-        elliptic_scores = self.elliptic.decision_function(X_scaled)
-        elliptic_preds = self.elliptic.predict(X_scaled)
+        print(">>> Huấn luyện One-Class SVM...")
+        self.ocsvm.fit(X_scaled)
+        ocsvm_scores = self.ocsvm.decision_function(X_scaled)
+        ocsvm_preds = self.ocsvm.predict(X_scaled)
 
         # Kết hợp kết quả (Ensemble Voting)
-        voting_matrix = np.column_stack([iforest_preds, lof_preds, elliptic_preds])
-        # Chuyển từ (-1, 1) sang (0, 1) để voting
-        voting_matrix_binary = (voting_matrix == -1).astype(int)
-        ensemble_votes = voting_matrix_binary.sum(axis=1)
-        ensemble_preds = np.where(ensemble_votes >= 2, -1, 1)  # >= 2 mô hình => anomaly
-
-        # Normalize scores về [-1, 1]
+        # Soft voting: chuẩn hóa anomaly_score và tính trung bình có trọng số
         iforest_scores_norm = (iforest_scores - iforest_scores.mean()) / (iforest_scores.std() + 1e-8)
         lof_scores_norm = (lof_scores - lof_scores.mean()) / (lof_scores.std() + 1e-8)
-        elliptic_scores_norm = (elliptic_scores - elliptic_scores.mean()) / (elliptic_scores.std() + 1e-8)
-        
-        # Ensemble score = average
-        ensemble_scores = (iforest_scores_norm + lof_scores_norm + elliptic_scores_norm) / 3
+        ocsvm_scores_norm = (ocsvm_scores - ocsvm_scores.mean()) / (ocsvm_scores.std() + 1e-8)
+        # Trọng số có thể điều chỉnh, mặc định đều
+        ensemble_scores = (iforest_scores_norm + lof_scores_norm + ocsvm_scores_norm) / 3
+        # Quyết định anomaly dựa trên ngưỡng động (dynamic contamination)
+        threshold = np.percentile(ensemble_scores, 100 * self.contamination)
+        ensemble_preds = np.where(ensemble_scores <= threshold, -1, 1)
 
         # Gắn kết quả vào DataFrame
         df_result = df.copy()
         df_result['anomaly_score_iforest'] = iforest_scores
         df_result['anomaly_score_lof'] = lof_scores
-        df_result['anomaly_score_elliptic'] = elliptic_scores
+        df_result['anomaly_score_ocsvm'] = ocsvm_scores
         df_result['anomaly_score'] = ensemble_scores  # Score chính
         
         df_result['is_anomaly_iforest'] = iforest_preds
         df_result['is_anomaly_lof'] = lof_preds
-        df_result['is_anomaly_elliptic'] = elliptic_preds
+        df_result['is_anomaly_ocsvm'] = ocsvm_preds
         df_result['is_anomaly'] = ensemble_preds  # Kết quả chính
 
         # In thống kê
@@ -155,14 +173,14 @@ class AnomalyDetector:
         print(f">>> Huấn luyện xong. Phát hiện {anomalies_count} hành vi dị biệt ({anomalies_pct:.2f}%)")
         print(f"    - IForest: {len(df_result[df_result['is_anomaly_iforest'] == -1])}")
         print(f"    - LOF: {len(df_result[df_result['is_anomaly_lof'] == -1])}")
-        print(f"    - Elliptic: {len(df_result[df_result['is_anomaly_elliptic'] == -1])}")
-        print(f"    - Ensemble: {anomalies_count} (vote >= 2)")
+        print(f"    - OneClassSVM: {len(df_result[df_result['is_anomaly_ocsvm'] == -1])}")
+        print(f"    - Ensemble: {anomalies_count} (soft voting)")
 
         # Lưu models
         os.makedirs(model_dir, exist_ok=True)
         joblib.dump(self.iforest, os.path.join(model_dir, 'isolation_forest.pkl'))
         joblib.dump(self.lof, os.path.join(model_dir, 'lof.pkl'))
-        joblib.dump(self.elliptic, os.path.join(model_dir, 'elliptic_envelope.pkl'))
+        joblib.dump(self.ocsvm, os.path.join(model_dir, 'oneclass_svm.pkl'))
         joblib.dump(self.scaler, os.path.join(model_dir, 'robust_scaler.pkl'))
         joblib.dump(used_cols, os.path.join(model_dir, 'feature_cols.pkl'))
         
@@ -171,7 +189,7 @@ class AnomalyDetector:
         
         return df_result
 
-    def predict_new_data(self, df_new: pd.DataFrame, model_dir: str) -> pd.DataFrame:
+def predict_new_data(self, df_new: pd.DataFrame, model_dir: str) -> pd.DataFrame:
         """
         Dự đoán trên dữ liệu mới (Inference)
         
@@ -204,11 +222,11 @@ class AnomalyDetector:
         print(">>> Chạy dự đoán...")
         iforest_scores = iforest.decision_function(X_new_scaled)
         lof_scores = lof.decision_function(X_new_scaled)  # Use decision_function for novelty=True
-        elliptic_scores = elliptic.decision_function(X_new_scaled)
         
         iforest_preds = iforest.predict(X_new_scaled)
         lof_preds = lof.predict(X_new_scaled)
-        elliptic_preds = elliptic.predict(X_new_scaled)
+        ocsvm_scores = ocsvm.decision_function(X_new_scaled)
+        ocsvm_preds = ocsvm.predict(X_new_scaled)
 
         voting_matrix = np.column_stack([iforest_preds, lof_preds, elliptic_preds])
         voting_matrix_binary = (voting_matrix == -1).astype(int)
@@ -218,17 +236,17 @@ class AnomalyDetector:
         df_result = df_new.copy()
         df_result['anomaly_score_iforest'] = iforest_scores
         df_result['anomaly_score_lof'] = lof_scores
-        df_result['anomaly_score_elliptic'] = elliptic_scores
+        df_result['anomaly_score_ocsvm'] = ocsvm_scores
         
         iforest_scores_norm = (iforest_scores - iforest_scores.mean()) / (iforest_scores.std() + 1e-8)
         lof_scores_norm = (lof_scores - lof_scores.mean()) / (lof_scores.std() + 1e-8)
-        elliptic_scores_norm = (elliptic_scores - elliptic_scores.mean()) / (elliptic_scores.std() + 1e-8)
+        ocsvm_scores_norm = (ocsvm_scores - ocsvm_scores.mean()) / (ocsvm_scores.std() + 1e-8)
         ensemble_scores = (iforest_scores_norm + lof_scores_norm + elliptic_scores_norm) / 3
         
         df_result['anomaly_score'] = ensemble_scores
         df_result['is_anomaly_iforest'] = iforest_preds
         df_result['is_anomaly_lof'] = lof_preds
-        df_result['is_anomaly_elliptic'] = elliptic_preds
+        df_result['is_anomaly_ocsvm'] = ocsvm_preds
         df_result['is_anomaly'] = ensemble_preds
 
         return df_result
